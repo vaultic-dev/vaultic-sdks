@@ -1,0 +1,140 @@
+package vaultic
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"sync"
+	"time"
+)
+
+// LeaseOptions for Client.Lease.
+type LeaseOptions struct {
+	TTL      string // e.g. "15m"; server default if empty
+	Consumer string // free-form label for who holds the lease
+}
+
+// Lease is a dynamic-secret lease, auto-renewed until Revoke or Client.Close.
+type Lease struct {
+	ID    string
+	Value map[string]string // the issued credential, e.g. username/password; never logged by this SDK
+
+	c      *Client
+	mu     sync.Mutex
+	expiry time.Time
+	maxExp time.Time
+	done   bool
+	stop   chan struct{}
+}
+
+// ExpiresAt is the current expiry; it moves forward as the lease renews.
+func (l *Lease) ExpiresAt() time.Time { l.mu.Lock(); defer l.mu.Unlock(); return l.expiry }
+
+// MaxExpiresAt is the hard end of the lease's lifetime.
+func (l *Lease) MaxExpiresAt() time.Time { return l.maxExp }
+
+// String never prints the credential.
+func (l *Lease) String() string { return "Lease(" + l.ID + ", value=<redacted>)" }
+
+// Lease issues a lease for the dynamic secret `key`, renewing at ~2/3 of the remaining TTL.
+func (c *Client) Lease(ctx context.Context, key string, o LeaseOptions) (*Lease, error) {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return nil, ErrClosed
+	}
+	body := map[string]string{}
+	if o.TTL != "" {
+		body["ttl"] = o.TTL
+	}
+	if o.Consumer != "" {
+		body["consumer"] = o.Consumer
+	}
+	res, err := c.do(ctx, http.MethodPost, "/dynamic-secrets/"+url.PathEscape(key)+"/leases", nil, body)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	var b struct {
+		LeaseID      string            `json:"leaseId"`
+		Value        map[string]string `json:"value"`
+		ExpiresAt    time.Time         `json:"expiresAt"`
+		MaxExpiresAt time.Time         `json:"maxExpiresAt"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&b); err != nil {
+		return nil, err
+	}
+	l := &Lease{ID: b.LeaseID, Value: b.Value, c: c, expiry: b.ExpiresAt, maxExp: b.MaxExpiresAt, stop: make(chan struct{})}
+	c.mu.Lock()
+	c.leases[l] = struct{}{}
+	c.mu.Unlock()
+	go l.renewLoop()
+	return l, nil
+}
+
+func (l *Lease) renewLoop() {
+	for {
+		l.mu.Lock()
+		exp := l.expiry
+		l.mu.Unlock()
+		if !exp.Before(l.maxExp) {
+			return // at max lifetime; cannot extend
+		}
+		wait := time.Until(exp) * 2 / 3
+		if wait < time.Second {
+			wait = time.Second
+		}
+		select {
+		case <-l.stop:
+			return
+		case <-l.c.bg.Done():
+			return
+		case <-time.After(wait):
+		}
+		ctx, cancel := context.WithTimeout(l.c.bg, 15*time.Second)
+		res, err := l.c.do(ctx, http.MethodPost, "/leases/"+url.PathEscape(l.ID)+"/renew", nil, map[string]string{})
+		if err != nil {
+			cancel()
+			l.c.report(err)
+			var ve *Error
+			if errors.As(err, &ve) {
+				return // server refused (revoked/expired): stop renewing
+			}
+			continue // transient: retry shortly
+		}
+		var b struct {
+			ExpiresAt time.Time `json:"expiresAt"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&b)
+		res.Body.Close()
+		cancel()
+		if !b.ExpiresAt.IsZero() {
+			l.mu.Lock()
+			l.expiry = b.ExpiresAt
+			l.mu.Unlock()
+		}
+	}
+}
+
+// Revoke ends the lease now and stops renewal. Safe to call more than once.
+func (l *Lease) Revoke(ctx context.Context) error {
+	l.mu.Lock()
+	if l.done {
+		l.mu.Unlock()
+		return nil
+	}
+	l.done = true
+	l.mu.Unlock()
+	close(l.stop)
+	l.c.mu.Lock()
+	delete(l.c.leases, l)
+	l.c.mu.Unlock()
+	res, err := l.c.do(ctx, http.MethodDelete, "/leases/"+url.PathEscape(l.ID), nil, nil)
+	if err != nil {
+		return err
+	}
+	return res.Body.Close()
+}

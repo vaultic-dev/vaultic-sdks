@@ -1,0 +1,229 @@
+{
+  "client": {
+    "workspace": "acme",
+    "project": "api",
+    "environment": "prod",
+    "token": "sht_test",
+    "refreshIntervalSeconds": 3600,
+    "staleIfErrorSeconds": 3600
+  },
+  "scenarios": [
+    {
+      "name": "get loads once and caches",
+      "steps": [
+        {
+          "op": "get",
+          "key": "A",
+          "expect": "1"
+        },
+        {
+          "op": "getAll",
+          "expect": {
+            "A": "1"
+          }
+        },
+        {
+          "stats": {
+            "exportCalls": 1
+          }
+        },
+        {
+          "stats": {
+            "lastAuth": "Bearer sht_test"
+          }
+        }
+      ]
+    },
+    {
+      "name": "missing key is NotFound; tryGet is null",
+      "steps": [
+        {
+          "op": "get",
+          "key": "MISSING",
+          "error": "NotFound"
+        },
+        {
+          "op": "tryGet",
+          "key": "MISSING",
+          "expect": null
+        }
+      ]
+    },
+    {
+      "name": "refresh is conditional and detects change",
+      "steps": [
+        {
+          "op": "get",
+          "key": "A",
+          "expect": "1"
+        },
+        {
+          "op": "refresh",
+          "expect": false
+        },
+        {
+          "stats": {
+            "notModified": 1
+          }
+        },
+        {
+          "server": {
+            "values": {
+              "A": "2"
+            },
+            "version": 2
+          }
+        },
+        {
+          "op": "refresh",
+          "expect": true
+        },
+        {
+          "op": "get",
+          "key": "A",
+          "expect": "2"
+        }
+      ]
+    },
+    {
+      "name": "stale value served when refresh fails",
+      "steps": [
+        {
+          "op": "get",
+          "key": "A",
+          "expect": "1"
+        },
+        {
+          "server": {
+            "failExport": true
+          }
+        },
+        {
+          "op": "refresh",
+          "expect": false
+        },
+        {
+          "op": "get",
+          "key": "A",
+          "expect": "1"
+        }
+      ]
+    },
+    {
+      "name": "previous value and typed errors",
+      "steps": [
+        {
+          "op": "getPrevious",
+          "key": "A",
+          "expect": "old"
+        },
+        {
+          "op": "getPrevious",
+          "key": "GONE",
+          "error": "Gone"
+        },
+        {
+          "op": "getPrevious",
+          "key": "NOPE",
+          "error": "Forbidden"
+        }
+      ]
+    },
+    {
+      "name": "consumer checkpoint reports applied versions",
+      "consumer": {
+        "identifier": "app/payments-api",
+        "kind": "sdk-test"
+      },
+      "steps": [
+        {
+          "op": "get",
+          "key": "A",
+          "expect": "1"
+        },
+        {
+          "waitStats": {
+            "checkpoints": [
+              {
+                "identifier": "app/payments-api",
+                "kind": "sdk-test",
+                "secrets": [
+                  {
+                    "secretId": "id-A",
+                    "version": 1
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "push mode refreshes on a change event",
+      "push": true,
+      "steps": [
+        {
+          "op": "get",
+          "key": "A",
+          "expect": "1"
+        },
+        {
+          "waitStats": {
+            "sseClients": 1
+          }
+        },
+        {
+          "server": {
+            "values": {
+              "A": "pushed"
+            },
+            "version": 2
+          }
+        },
+        {
+          "emit": true
+        },
+        {
+          "waitGet": {
+            "key": "A",
+            "expect": "pushed"
+          }
+        }
+      ]
+    },
+    {
+      "name": "lease auto-renews and is revoked on close",
+      "steps": [
+        {
+          "op": "lease",
+          "key": "DB",
+          "expect": {
+            "username": "user",
+            "password": "pass"
+          }
+        },
+        {
+          "waitStats": {
+            "leaseCalls": [
+              "issue",
+              "renew"
+            ]
+          }
+        },
+        {
+          "close": true
+        },
+        {
+          "stats": {
+            "leaseCalls": [
+              "issue",
+              "renew",
+              "revoke"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

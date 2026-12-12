@@ -1,0 +1,8 @@
+Cargo.lock
+dist/
+*.egg-info/
+node_modules/
+__pycache__/
+.pytest_cache/
+target/
+.venv/
