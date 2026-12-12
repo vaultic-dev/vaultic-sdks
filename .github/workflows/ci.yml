@@ -1,8 +1,7 @@
 name: CI
 
 # Every push/PR: per-SDK typecheck/build/test (each runs the shared conformance suite against the
-# mock server) plus the real-server end-to-end job (e2e.yml), which runs all four SDKs against a
-# real Vaultic server and database.
+# mock server). The real-server end-to-end test is run locally, not in CI (see e2e/README.md).
 on:
   push:
     branches: [main]
@@ -73,7 +72,3 @@ jobs:
         with: { node-version: 22 }
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-
-  e2e:
-    uses: ./.github/workflows/e2e.yml
-    secrets: inherit
