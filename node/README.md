@@ -1,9 +1,13 @@
-# @vaultic/sdk
+# @vaultic-dev/sdk
+
+```bash
+npm install @vaultic-dev/sdk
+```
 
 Runtime SDK for Node ≥ 20. Zero dependencies. Secrets live in memory only.
 
 ```ts
-import { Vaultic, workloadIdentity } from "@vaultic/sdk";
+import { Vaultic, workloadIdentity } from "@vaultic-dev/sdk";
 
 const vaultic = new Vaultic({
   workspace: "acme", project: "api", environment: "prod",

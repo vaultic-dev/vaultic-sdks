@@ -1,4 +1,8 @@
-# vaultic (Python SDK)
+# vaultic-sdk (Python SDK)
+
+```bash
+pip install vaultic-sdk   # import vaultic
+```
 
 ```python
 from vaultic import Vaultic, workload_identity

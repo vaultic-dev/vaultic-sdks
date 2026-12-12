@@ -1,4 +1,8 @@
-# vaultic (Rust SDK)
+# vaultic-sdk (Rust SDK)
+
+```bash
+cargo add vaultic-sdk   # use vaultic::…
+```
 
 ```rust
 use vaultic::{Auth, Consumer, Options, Vaultic, WorkloadIdentityOptions};

@@ -121,7 +121,7 @@ async function startMock(): Promise<Mock> {
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, server, state };
 }
 
-describe("@vaultic/sdk", () => {
+describe("@vaultic-dev/sdk", () => {
   const open: Array<{ close(): Promise<void> }> = [];
   const servers: Server[] = [];
   afterEach(async () => {

@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "vaultic"
+name = "vaultic-sdk"
 version = "0.1.0"
 description = "Official Vaultic runtime SDK for Python: fetch secrets by name, cache in memory, refresh live, authenticate keylessly via workload identity."
 readme = "README.md"
