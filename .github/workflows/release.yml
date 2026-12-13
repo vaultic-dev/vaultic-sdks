@@ -1,23 +1,29 @@
 name: Release
 
-# Publishes one SDK when you push its tag:
-#   node-v0.1.1    -> npm    @vaultic-dev/sdk
-#   python-v0.1.1  -> PyPI   vaultic-sdk
-#   rust-v0.1.1    -> crates vaultic-sdk
-# (Go has no registry: tag `go/v0.1.1` and it is available to `go get`.)
+# Merge to main = release. For each SDK, if its version file names a version that has no git tag yet,
+# the job tests it, publishes it, then creates the tag. A merge that doesn't bump a version does
+# nothing. To release: bump the version in the PR and merge.
+#   node/package.json     -> npm    @vaultic-dev/sdk    (tag node-vX.Y.Z)
+#   python/pyproject.toml -> PyPI   vaultic-sdk         (tag python-vX.Y.Z)
+#   rust/Cargo.toml       -> crates vaultic-sdk         (tag rust-vX.Y.Z)
+#   go/VERSION            -> Go proxy, tag only         (tag go/vX.Y.Z)
 #
-# The registry tokens are not stored in GitHub. They live in Vaultic and the job reads them with
-# its GitHub OIDC token (workload identity). One-time setup:
-#   - Vaultic: env `pipeline` in the project that holds them, with secrets NPM_TOKEN, PYPI_TOKEN,
-#     CARGO_REGISTRY_TOKEN, and a workload-identity trust rule for repository vaultic-dev/vaultic-sdks.
-#   - This repo, Settings > Secrets and variables > Actions > Variables:
-#     VAULTIC_WORKLOAD_PROVIDER, VAULTIC_WORKSPACE, VAULTIC_PROJECT (optional: VAULTIC_ENVIRONMENT).
+# The registry tokens are not stored in GitHub. They live in Vaultic (project vaultic, env
+# pipeline) and the job reads them with its GitHub OIDC token (workload identity); the trust rule
+# `sdks-release` allows this repo on refs/heads/main only. Repo Actions variables:
+# VAULTIC_WORKLOAD_PROVIDER, VAULTIC_WORKSPACE, VAULTIC_PROJECT (optional: VAULTIC_ENVIRONMENT).
 on:
   push:
-    tags: ["node-v*", "python-v*", "rust-v*"]
+    branches: [main]
+    paths: ["node/**", "python/**", "rust/**", "go/**", ".github/workflows/release.yml", ".github/scripts/**"]
+  workflow_dispatch: {}
 
 permissions:
   contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   VAULTIC_WORKLOAD_PROVIDER: ${{ vars.VAULTIC_WORKLOAD_PROVIDER }}
@@ -27,67 +33,207 @@ env:
 
 jobs:
   node:
-    if: startsWith(github.ref_name, 'node-v')
     runs-on: ubuntu-latest
-    permissions: { contents: read, id-token: write } # id-token: Vaultic sign-in + npm provenance
-    defaults: { run: { working-directory: node } }
+    permissions: { contents: write, id-token: write } # write: create the tag; id-token: Vaultic sign-in + npm provenance
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+        with: { fetch-depth: 0 }
+      - name: Is this version already released?
+        id: v
+        working-directory: node
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          tag="node-v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "release=false" >> "$GITHUB_OUTPUT"; echo "$tag already exists, nothing to do"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"; echo "releasing $tag"
+          fi
+      - name: pnpm
+        if: steps.v.outputs.release == 'true'
+        uses: pnpm/action-setup@v4
         with: { version: 9 }
-      - uses: actions/setup-node@v4
+      - name: Node
+        if: steps.v.outputs.release == 'true'
+        uses: actions/setup-node@v4
         with: { node-version: 22, registry-url: "https://registry.npmjs.org" }
-      - name: Tag matches package.json
-        run: test "node-v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm test
-      - run: pnpm build
+      - name: Install
+        if: steps.v.outputs.release == 'true'
+        working-directory: node
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        if: steps.v.outputs.release == 'true'
+        working-directory: node
+        run: pnpm typecheck
+      - name: Test
+        if: steps.v.outputs.release == 'true'
+        working-directory: node
+        run: pnpm test
+      - name: Build
+        if: steps.v.outputs.release == 'true'
+        working-directory: node
+        run: pnpm build
       - name: Get NPM_TOKEN from Vaultic
+        if: steps.v.outputs.release == 'true'
+        working-directory: node
         run: ../.github/scripts/vaultic-secret.sh NPM_TOKEN
-      - run: npm publish --provenance
+      - name: Publish
+        if: steps.v.outputs.release == 'true'
+        working-directory: node
+        run: npm publish --provenance
         env:
           NODE_AUTH_TOKEN: ${{ env.NPM_TOKEN }}
+      - name: Tag the release
+        if: steps.v.outputs.release == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.v.outputs.tag }}" -m "${{ steps.v.outputs.tag }}"
+          git push origin "${{ steps.v.outputs.tag }}"
 
   python:
-    if: startsWith(github.ref_name, 'python-v')
     runs-on: ubuntu-latest
-    permissions: { contents: read, id-token: write }
-    defaults: { run: { working-directory: python } }
+    permissions: { contents: write, id-token: write } # write: create the tag; id-token: Vaultic sign-in
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+        with: { fetch-depth: 0 }
+      - name: Is this version already released?
+        id: v
+        working-directory: python
+        run: |
+          version="$(python3 -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")"
+          tag="python-v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "release=false" >> "$GITHUB_OUTPUT"; echo "$tag already exists, nothing to do"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"; echo "releasing $tag"
+          fi
+      - name: Python
+        if: steps.v.outputs.release == 'true'
+        uses: actions/setup-python@v5
         with: { python-version: "3.13" }
-      - uses: actions/setup-node@v4 # conformance mock server + Vaultic CLI
+      - name: Node (conformance mock + Vaultic CLI)
+        if: steps.v.outputs.release == 'true'
+        uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - name: Tag matches pyproject.toml
-        run: test "python-v$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")" = "$GITHUB_REF_NAME"
-      - run: pip install -e '.[test]' build twine
-      - run: pytest -q
-      - run: python -m build
-      - run: twine check dist/*
+      - name: Install
+        if: steps.v.outputs.release == 'true'
+        working-directory: python
+        run: pip install -e '.[test]' build twine
+      - name: Test
+        if: steps.v.outputs.release == 'true'
+        working-directory: python
+        run: pytest -q
+      - name: Build
+        if: steps.v.outputs.release == 'true'
+        working-directory: python
+        run: python -m build
+      - name: Check the build
+        if: steps.v.outputs.release == 'true'
+        working-directory: python
+        run: twine check dist/*
       - name: Get PYPI_TOKEN from Vaultic
+        if: steps.v.outputs.release == 'true'
+        working-directory: python
         run: ../.github/scripts/vaultic-secret.sh PYPI_TOKEN
-      - run: twine upload dist/*
+      - name: Publish
+        if: steps.v.outputs.release == 'true'
+        working-directory: python
+        run: twine upload dist/*
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ env.PYPI_TOKEN }}
+      - name: Tag the release
+        if: steps.v.outputs.release == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.v.outputs.tag }}" -m "${{ steps.v.outputs.tag }}"
+          git push origin "${{ steps.v.outputs.tag }}"
 
   rust:
-    if: startsWith(github.ref_name, 'rust-v')
     runs-on: ubuntu-latest
-    permissions: { contents: read, id-token: write }
-    defaults: { run: { working-directory: rust } }
+    permissions: { contents: write, id-token: write } # write: create the tag; id-token: Vaultic sign-in
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4 # conformance mock server + Vaultic CLI
+        with: { fetch-depth: 0 }
+      - name: Is this version already released?
+        id: v
+        working-directory: rust
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          tag="rust-v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "release=false" >> "$GITHUB_OUTPUT"; echo "$tag already exists, nothing to do"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"; echo "releasing $tag"
+          fi
+      - name: Rust
+        if: steps.v.outputs.release == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - name: Node (conformance mock + Vaultic CLI)
+        if: steps.v.outputs.release == 'true'
+        uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - name: Tag matches Cargo.toml
-        run: test "rust-v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')" = "$GITHUB_REF_NAME"
-      - run: cargo test
+      - name: Test
+        if: steps.v.outputs.release == 'true'
+        working-directory: rust
+        run: cargo test
       - name: Get CARGO_REGISTRY_TOKEN from Vaultic
+        if: steps.v.outputs.release == 'true'
+        working-directory: rust
         run: ../.github/scripts/vaultic-secret.sh CARGO_REGISTRY_TOKEN
-      - run: cargo publish
+      - name: Publish
+        if: steps.v.outputs.release == 'true'
+        working-directory: rust
+        run: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ env.CARGO_REGISTRY_TOKEN }}
+      - name: Tag the release
+        if: steps.v.outputs.release == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.v.outputs.tag }}" -m "${{ steps.v.outputs.tag }}"
+          git push origin "${{ steps.v.outputs.tag }}"
+
+  go:
+    runs-on: ubuntu-latest
+    permissions: { contents: write, id-token: write } # write: create the tag; id-token: Vaultic sign-in
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Is this version already released?
+        id: v
+        working-directory: go
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag="go/v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "release=false" >> "$GITHUB_OUTPUT"; echo "$tag already exists, nothing to do"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"; echo "releasing $tag"
+          fi
+      - name: Go
+        if: steps.v.outputs.release == 'true'
+        uses: actions/setup-go@v5
+        with: { go-version: "1.22", cache-dependency-path: go/go.mod }
+      - name: Node (conformance mock)
+        if: steps.v.outputs.release == 'true'
+        uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Test
+        if: steps.v.outputs.release == 'true'
+        working-directory: go
+        run: go vet ./... && go test -race -count=1 ./...
+      - name: Tag the release
+        if: steps.v.outputs.release == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.v.outputs.tag }}" -m "${{ steps.v.outputs.tag }}"
+          git push origin "${{ steps.v.outputs.tag }}"
