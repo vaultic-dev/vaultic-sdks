@@ -1,0 +1,93 @@
+name: Release
+
+# Publishes one SDK when you push its tag:
+#   node-v0.1.1    -> npm    @vaultic-dev/sdk
+#   python-v0.1.1  -> PyPI   vaultic-sdk
+#   rust-v0.1.1    -> crates vaultic-sdk
+# (Go has no registry: tag `go/v0.1.1` and it is available to `go get`.)
+#
+# The registry tokens are not stored in GitHub. They live in Vaultic and the job reads them with
+# its GitHub OIDC token (workload identity). One-time setup:
+#   - Vaultic: env `pipeline` in the project that holds them, with secrets NPM_TOKEN, PYPI_TOKEN,
+#     CARGO_REGISTRY_TOKEN, and a workload-identity trust rule for repository vaultic-dev/vaultic-sdks.
+#   - This repo, Settings > Secrets and variables > Actions > Variables:
+#     VAULTIC_WORKLOAD_PROVIDER, VAULTIC_WORKSPACE, VAULTIC_PROJECT (optional: VAULTIC_ENVIRONMENT).
+on:
+  push:
+    tags: ["node-v*", "python-v*", "rust-v*"]
+
+permissions:
+  contents: read
+
+env:
+  VAULTIC_WORKLOAD_PROVIDER: ${{ vars.VAULTIC_WORKLOAD_PROVIDER }}
+  VAULTIC_WORKSPACE: ${{ vars.VAULTIC_WORKSPACE }}
+  VAULTIC_PROJECT: ${{ vars.VAULTIC_PROJECT }}
+  VAULTIC_ENVIRONMENT: ${{ vars.VAULTIC_ENVIRONMENT || 'pipeline' }}
+
+jobs:
+  node:
+    if: startsWith(github.ref_name, 'node-v')
+    runs-on: ubuntu-latest
+    permissions: { contents: read, id-token: write } # id-token: Vaultic sign-in + npm provenance
+    defaults: { run: { working-directory: node } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with: { version: 9 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, registry-url: "https://registry.npmjs.org" }
+      - name: Tag matches package.json
+        run: test "node-v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - name: Get NPM_TOKEN from Vaultic
+        run: ../.github/scripts/vaultic-secret.sh NPM_TOKEN
+      - run: npm publish --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ env.NPM_TOKEN }}
+
+  python:
+    if: startsWith(github.ref_name, 'python-v')
+    runs-on: ubuntu-latest
+    permissions: { contents: read, id-token: write }
+    defaults: { run: { working-directory: python } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - uses: actions/setup-node@v4 # conformance mock server + Vaultic CLI
+        with: { node-version: 22 }
+      - name: Tag matches pyproject.toml
+        run: test "python-v$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")" = "$GITHUB_REF_NAME"
+      - run: pip install -e '.[test]' build twine
+      - run: pytest -q
+      - run: python -m build
+      - run: twine check dist/*
+      - name: Get PYPI_TOKEN from Vaultic
+        run: ../.github/scripts/vaultic-secret.sh PYPI_TOKEN
+      - run: twine upload dist/*
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ env.PYPI_TOKEN }}
+
+  rust:
+    if: startsWith(github.ref_name, 'rust-v')
+    runs-on: ubuntu-latest
+    permissions: { contents: read, id-token: write }
+    defaults: { run: { working-directory: rust } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4 # conformance mock server + Vaultic CLI
+        with: { node-version: 22 }
+      - name: Tag matches Cargo.toml
+        run: test "rust-v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')" = "$GITHUB_REF_NAME"
+      - run: cargo test
+      - name: Get CARGO_REGISTRY_TOKEN from Vaultic
+        run: ../.github/scripts/vaultic-secret.sh CARGO_REGISTRY_TOKEN
+      - run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ env.CARGO_REGISTRY_TOKEN }}

@@ -6,6 +6,10 @@ rust-version = "1.75"
 description = "Official Vaultic runtime SDK for Rust: fetch secrets by name, cache in memory, refresh live, authenticate keylessly via workload identity."
 license = "Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/vaultic-dev/vaultic-sdks"
+homepage = "https://vaultic.dev"
+keywords = ["secrets", "vault", "vaultic", "sdk"]
+categories = ["api-bindings", "authentication"]
 
 [lib]
 name = "vaultic" # `use vaultic::…`; the crates.io package is `vaultic-sdk`
