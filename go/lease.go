@@ -75,18 +75,45 @@ func (c *Client) Lease(ctx context.Context, key string, o LeaseOptions) (*Lease,
 	return l, nil
 }
 
+// transient reports whether a failed renewal is worth retrying: a network error, a request
+// timeout, a rate limit or a server error. Anything else (revoked, expired, forbidden) is final.
+func transient(err error) bool {
+	var ve *Error
+	if !errors.As(err, &ve) {
+		return true
+	}
+	return ve.Status == 408 || ve.Status == 429 || ve.Status >= 500
+}
+
+// retryDelay is how soon to retry a failed renewal: 5 s, sooner as the expiry gets close.
+func retryDelay(remaining time.Duration) time.Duration {
+	d := remaining / 3
+	if d > 5*time.Second {
+		d = 5 * time.Second
+	}
+	if d < time.Second {
+		d = time.Second
+	}
+	return d
+}
+
 func (l *Lease) renewLoop() {
+	var retry time.Duration // set after a transient failure: try again soon without touching expiry
 	for {
 		l.mu.Lock()
 		exp := l.expiry
 		l.mu.Unlock()
-		if !exp.Before(l.maxExp) {
-			return // at max lifetime; cannot extend
+		wait := retry
+		if wait == 0 {
+			if !exp.Before(l.maxExp) {
+				return // at max lifetime; cannot extend
+			}
+			wait = time.Until(exp) * 2 / 3
+			if wait < time.Second {
+				wait = time.Second
+			}
 		}
-		wait := time.Until(exp) * 2 / 3
-		if wait < time.Second {
-			wait = time.Second
-		}
+		retry = 0
 		select {
 		case <-l.stop:
 			return
@@ -99,23 +126,33 @@ func (l *Lease) renewLoop() {
 		if err != nil {
 			cancel()
 			l.c.report(err)
-			var ve *Error
-			if errors.As(err, &ve) {
-				return // server refused (revoked/expired): stop renewing
+			if !transient(err) {
+				return // server refused (revoked/expired/forbidden): stop renewing
 			}
-			continue // transient: retry shortly
+			if !time.Now().Before(exp) {
+				return // the lease has expired: nothing left to renew
+			}
+			retry = retryDelay(time.Until(exp))
+			continue
 		}
 		var b struct {
 			ExpiresAt time.Time `json:"expiresAt"`
 		}
-		_ = json.NewDecoder(res.Body).Decode(&b)
+		decodeErr := json.NewDecoder(res.Body).Decode(&b)
 		res.Body.Close()
 		cancel()
-		if !b.ExpiresAt.IsZero() {
-			l.mu.Lock()
-			l.expiry = b.ExpiresAt
-			l.mu.Unlock()
+		if decodeErr != nil || b.ExpiresAt.IsZero() {
+			// A renewal we cannot read is not a renewal: retry rather than spin on the old expiry.
+			l.c.report(errors.New("vaultic: lease renewal response had no usable expiresAt"))
+			if !time.Now().Before(exp) {
+				return // the lease has expired: nothing left to renew
+			}
+			retry = retryDelay(time.Until(exp))
+			continue
 		}
+		l.mu.Lock()
+		l.expiry = b.ExpiresAt
+		l.mu.Unlock()
 	}
 }
 

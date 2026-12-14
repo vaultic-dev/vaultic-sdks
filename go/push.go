@@ -12,8 +12,10 @@ import (
 // conditional re-fetch. Polling keeps running as a fallback.
 func (c *Client) pushLoop() {
 	attempt := 0
+	force := false // the stream was rejected with 401: mint a fresh token for the next attempt
 	for c.bg.Err() == nil {
-		err := c.streamOnce(&attempt)
+		err := c.streamOnce(&attempt, force)
+		force = false
 		if c.bg.Err() != nil {
 			return
 		}
@@ -21,6 +23,9 @@ func (c *Client) pushLoop() {
 		var ve *Error
 		if errors.As(err, &ve) && (ve.Status == 403 || ve.Status == 404) {
 			return // the server doesn't offer the stream; polling covers it
+		}
+		if errors.As(err, &ve) && ve.Status == 401 {
+			force = true
 		}
 		attempt++
 		wait := time.Duration(1<<min(attempt, 5)) * time.Second
@@ -32,9 +37,9 @@ func (c *Client) pushLoop() {
 	}
 }
 
-func (c *Client) streamOnce(attempt *int) error {
+func (c *Client) streamOnce(attempt *int, force bool) error {
 	ac := AuthContext{ServerURL: c.serverURL, Workspace: c.workspace, HTTP: c.http}
-	tok, err := c.auth.Token(c.bg, ac, false)
+	tok, err := c.auth.Token(c.bg, ac, force)
 	if err != nil {
 		return err
 	}
@@ -66,7 +71,7 @@ func (c *Client) streamOnce(attempt *int) error {
 			event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 		case line == "":
 			if event == "change" {
-				if err := c.refreshOnce(c.bg); err != nil {
+				if err := c.refreshOnce(c.bg, false); err != nil {
 					c.report(err)
 				}
 			}

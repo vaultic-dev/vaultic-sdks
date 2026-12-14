@@ -70,6 +70,17 @@ interface Listener {
   handler: ChangeHandler;
 }
 
+/** How soon to retry a failed renewal: 5 s, sooner as the expiry gets close. */
+function retryDelayMs(remainingMs: number): number {
+  return Math.min(5_000, Math.max(1_000, remainingMs / 3));
+}
+
+/** Worth retrying: no HTTP status (network), request timeout, rate limit, or a server error. */
+function isTransient(err: unknown): boolean {
+  if (!(err instanceof VaulticError) || err.status === undefined) return true;
+  return err.status === 408 || err.status === 429 || err.status >= 500;
+}
+
 export class Vaultic {
   readonly #serverUrl: string;
   readonly #workspace: string;
@@ -89,6 +100,7 @@ export class Vaultic {
   #loading: Promise<Snapshot> | null = null;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #closed = false;
+  #started = false;
   #failures = 0;
   #listeners: Listener[] = [];
 
@@ -138,7 +150,7 @@ export class Vaultic {
   /** Force an immediate re-check against the server. Resolves true if values changed. */
   async refresh(): Promise<boolean> {
     const before = this.#snap?.etag;
-    await this.#refreshOnce();
+    await this.#refreshOnce(true); // an explicit refresh reports failure instead of serving stale
     return this.#snap?.etag !== before;
   }
 
@@ -198,27 +210,32 @@ export class Vaultic {
       },
     };
 
-    const scheduleRenew = () => {
+    // `retryMs` re-tries a failed renewal soon without touching `expiresAt`, which only ever holds
+    // a value the server confirmed.
+    const scheduleRenew = (retryMs?: number) => {
       if (done || this.#closed) return;
+      if (retryMs === undefined && expiresAt.getTime() >= maxExpiresAt.getTime()) return; // at max lifetime; cannot extend
       const remaining = expiresAt.getTime() - Date.now();
-      if (expiresAt.getTime() >= maxExpiresAt.getTime()) return; // at max lifetime; cannot extend
       timer = setTimeout(async () => {
         if (done) return;
         try {
           const r = await this.#request("POST", `/leases/${encodeURIComponent(b.leaseId)}/renew`, { body: {} });
-          const next = (await r.json()) as { expiresAt: string };
-          expiresAt = new Date(next.expiresAt);
+          const next = (await r.json()) as { expiresAt?: unknown };
+          const t = new Date(String(next.expiresAt)).getTime();
+          // A renewal we cannot read is not a renewal: retry rather than spin on an Invalid Date.
+          if (!Number.isFinite(t)) throw new VaulticError("Lease renewal response had no usable expiresAt");
+          expiresAt = new Date(t);
         } catch (err) {
           this.#onError?.(err as Error);
-          if (!(err instanceof VaulticError) || err.status === undefined) {
-            // transient failure: retry soon, still before expiry
-            expiresAt = new Date(Math.max(expiresAt.getTime(), Date.now() + 5_000));
-          } else {
-            return; // server refused (revoked/expired): stop renewing
-          }
+          // A definitive refusal (revoked, expired, forbidden) ends renewal; a network error, 408,
+          // 429 or 5xx is transient, so keep trying while the lease may still be alive.
+          if (!isTransient(err)) return;
+          if (expiresAt.getTime() <= Date.now()) return; // the lease has expired: nothing left to renew
+          scheduleRenew(retryDelayMs(expiresAt.getTime() - Date.now()));
+          return;
         }
         scheduleRenew();
-      }, Math.max(1_000, remaining * (2 / 3)));
+      }, retryMs ?? Math.max(1_000, remaining * (2 / 3)));
       timer.unref?.();
     };
     this.#leases.add(lease);
@@ -306,19 +323,35 @@ export class Vaultic {
 
   async #load(): Promise<Snapshot> {
     const result = await this.#fetchSnapshot();
+    if (this.#closed) throw new VaulticError("Vaultic client is closed");
+    if (this.#snap) return this.#snap; // a concurrent refresh installed a snapshot first: keep it
     // No snapshot yet means no If-None-Match was sent, so 304 cannot happen.
     const snap = result as Snapshot;
     this.#snap = snap;
     void this.#checkpoint(snap);
-    this.#schedule();
-    if (this.#push) void this.#pushLoop();
+    this.#startBackground();
     return snap;
   }
 
-  async #refreshOnce(): Promise<void> {
-    if (this.#closed) return;
+  /** Starts the poll timer (and the SSE stream, if enabled) once, whichever call installed the first snapshot. */
+  #startBackground(): void {
+    if (this.#started || this.#closed) return;
+    this.#started = true;
+    this.#schedule();
+    if (this.#push) void this.#pushLoop();
+  }
+
+  /** `strict`: a failed check throws even when stale values could still be served (explicit refresh). */
+  async #refreshOnce(strict = false): Promise<void> {
+    if (this.#closed) {
+      if (strict) throw new VaulticError("Vaultic client is closed");
+      return;
+    }
+    // A first load is in flight: let it install the snapshot, then re-check conditionally.
+    if (!this.#snap && this.#loading) await this.#loading.catch(() => undefined);
     try {
       const result = await this.#fetchSnapshot();
+      if (this.#closed) return; // closed while fetching: don't put secrets back on a closed client
       this.#failures = 0;
       if (result === "not-modified") {
         if (this.#snap) this.#snap.fetchedAt = Date.now();
@@ -326,12 +359,14 @@ export class Vaultic {
       }
       const prev = this.#snap;
       this.#snap = result;
-      await this.#notify(prev, result);
+      this.#startBackground();
+      // The first snapshot is not a change: listeners hear about later differences only.
+      if (prev) await this.#notify(prev, result);
       void this.#checkpoint(result);
     } catch (err) {
       this.#failures++;
       const staleFor = this.#snap ? Date.now() - this.#snap.fetchedAt : Infinity;
-      if (this.#snap && staleFor <= this.#refreshMs + this.#staleMs) {
+      if (!strict && this.#snap && staleFor <= this.#refreshMs + this.#staleMs) {
         this.#onError?.(err as Error); // serve stale
         return;
       }
@@ -339,10 +374,10 @@ export class Vaultic {
     }
   }
 
-  async #notify(prev: Snapshot | null, next: Snapshot): Promise<void> {
-    const keys = new Set([...Object.keys(prev?.values ?? {}), ...Object.keys(next.values)]);
+  async #notify(prev: Snapshot, next: Snapshot): Promise<void> {
+    const keys = new Set([...Object.keys(prev.values), ...Object.keys(next.values)]);
     for (const key of keys) {
-      const a = prev?.values[key];
+      const a = prev.values[key];
       const b = next.values[key];
       if (a === b) continue;
       for (const l of this.#listeners) {
@@ -377,10 +412,15 @@ export class Vaultic {
   /** SSE subscription: any `change` event triggers an immediate conditional re-fetch. */
   async #pushLoop(): Promise<void> {
     let attempt = 0;
+    let force = false; // the stream was rejected with 401: mint a fresh token for the next attempt
     while (!this.#closed) {
       const ctrl = (this.#pushAbort = new AbortController());
       try {
-        const token = await this.#auth.getToken({ serverUrl: this.#serverUrl, workspace: this.#workspace, fetch: this.#fetch });
+        const token = await this.#auth.getToken(
+          { serverUrl: this.#serverUrl, workspace: this.#workspace, fetch: this.#fetch },
+          { force }
+        );
+        force = false;
         const res = await this.#fetch(`${this.#serverUrl}${this.#envPath("/events")}`, {
           headers: { authorization: `Bearer ${token}`, accept: "text/event-stream", "x-vaultic-source": "sdk-node" },
           signal: ctrl.signal,
@@ -410,6 +450,7 @@ export class Vaultic {
       } catch (err) {
         if (this.#closed) return;
         this.#onError?.(err as Error);
+        if (err instanceof VaulticError && err.status === 401) force = true;
         // A server that doesn't offer the stream (404/403) isn't worth hammering; polling covers it.
         if (err instanceof VaulticError && (err.status === 404 || err.status === 403)) return;
       }

@@ -41,18 +41,23 @@ class AsyncLease:
         await self._client._request("DELETE", f"/leases/{quote(self.lease_id, safe='')}")
 
     async def _renew_loop(self) -> None:
-        while not self._done and not self._client._closed and self.expires_at < self.max_expires_at:
+        retry: Optional[float] = None
+        while not self._done and not self._client._closed:
+            if retry is None and self.expires_at >= self.max_expires_at:
+                return  # at max lifetime; cannot extend
             remaining = (self.expires_at - datetime.now(self.expires_at.tzinfo)).total_seconds()
-            await asyncio.sleep(max(1.0, remaining * 2 / 3))
+            await asyncio.sleep(retry if retry is not None else max(1.0, remaining * 2 / 3))
+            retry = None
             try:
                 res = await self._client._request("POST", f"/leases/{quote(self.lease_id, safe='')}/renew", json={})
                 self.expires_at = _parse_ts(res.json()["expiresAt"])
-            except VaulticError as err:
-                self._client._report(err)
-                if err.status is not None:
-                    return
             except Exception as err:
                 self._client._report(err)
+                if not _core.is_transient(err):
+                    return  # definitive refusal (revoked, expired, forbidden): stop renewing
+                if datetime.now(self.expires_at.tzinfo) >= self.expires_at:
+                    return  # the lease has expired: nothing left to renew
+                retry = _core.retry_delay((self.expires_at - datetime.now(self.expires_at.tzinfo)).total_seconds())  # transient: try again soon
 
 
 class AsyncVaultic:
@@ -116,7 +121,7 @@ class AsyncVaultic:
 
     async def refresh(self) -> bool:
         before = self._snap.etag if self._snap else None
-        await self._refresh_once()
+        await self._refresh_once(strict=True)  # an explicit refresh reports failure instead of serving stale
         return (self._snap.etag if self._snap else None) != before
 
     def on_change(self, keys, handler=None):
@@ -219,27 +224,34 @@ class AsyncVaultic:
     async def _ensure(self) -> Snapshot:
         if self._closed:
             raise VaulticError("Vaultic client is closed")
-        async with self._lock:
-            if self._snap is None:
-                self._snap = await self._fetch()
-                snap = self._snap
-                self._start_background()
-            elif not _core.within_stale_allowance(self._cfg, self._snap):
-                snap = None
-            else:
-                return self._snap
-        if snap is not None:
-            await self._after_apply(None, snap)
-            return snap
-        await self._refresh_once()
-        return self._snap  # type: ignore[return-value]
+        snap = self._snap
+        if snap is not None and _core.within_stale_allowance(self._cfg, snap):
+            return snap  # fast path: never waits for a refresh that is in flight
+        await self._refresh_once(only_if_stale=True)
+        snap = self._snap
+        if snap is None:
+            raise VaulticError("Vaultic client is closed")
+        return snap
 
-    async def _refresh_once(self) -> None:
+    async def _refresh_once(self, strict: bool = False, only_if_stale: bool = False) -> None:
+        """One network refresh, serialised. ``strict``: a failure raises even when stale values
+        could still be served (used by the public ``refresh()``). ``only_if_stale``: skip the fetch
+        when another caller installed a usable snapshot while this one waited for the lock."""
         if self._closed:
+            if strict:
+                raise VaulticError("Vaultic client is closed")
             return
-        async with self._lock:
+        async with self._lock:  # serialises fetches only; reads never take it
+            if self._closed:
+                if strict:
+                    raise VaulticError("Vaultic client is closed")
+                return
+            if only_if_stale and self._snap is not None and _core.within_stale_allowance(self._cfg, self._snap):
+                return
             try:
                 nxt = await self._fetch()
+                if self._closed:
+                    return  # closed while fetching: don't put secrets back on a closed client
                 self._failures = 0
                 if nxt is None:
                     if self._snap:
@@ -248,22 +260,25 @@ class AsyncVaultic:
                 prev, self._snap = self._snap, nxt
             except Exception as err:
                 self._failures += 1
-                if self._snap and _core.within_stale_allowance(self._cfg, self._snap):
-                    self._report(err)
+                if not strict and self._snap and _core.within_stale_allowance(self._cfg, self._snap):
+                    self._report(err)  # serve stale
                     return
                 raise
-        await self._after_apply(prev, nxt)
+            self._start_background()
+        await self._after_apply(prev, nxt)  # outside the lock: handlers may call back into the client
 
     async def _after_apply(self, prev: Optional[Snapshot], nxt: Snapshot) -> None:
-        for key, new, old in _core.diff(prev, nxt):
-            for keys, handler in list(self._listeners):
-                if keys is None or key in keys:
-                    try:
-                        r = handler(new, old, key)
-                        if asyncio.iscoroutine(r):
-                            await r
-                    except Exception as err:
-                        self._report(err)
+        # The first snapshot is not a change: listeners hear about later differences only.
+        if prev is not None:
+            for key, new, old in _core.diff(prev, nxt):
+                for keys, handler in list(self._listeners):
+                    if keys is None or key in keys:
+                        try:
+                            r = handler(new, old, key)
+                            if asyncio.iscoroutine(r):
+                                await r
+                        except Exception as err:
+                            self._report(err)
         if self._cfg.consumer:
             self._spawn(self._send_checkpoint(nxt))
 
@@ -291,10 +306,12 @@ class AsyncVaultic:
 
     async def _push_loop(self) -> None:
         attempt = 0
+        force = False  # the stream was rejected with 401: mint a fresh token for the next attempt
         while not self._closed:
             try:
                 ctx = AsyncAuthContext(self._cfg.server_url, self._cfg.workspace, self._http)
-                token = await self._auth.aget_token(ctx)
+                token = await self._auth.aget_token(ctx, force=force)
+                force = False
                 async with self._http.stream(
                     "GET",
                     self._cfg.server_url + self._cfg.env_path("/events"),
@@ -321,6 +338,8 @@ class AsyncVaultic:
                 if self._closed:
                     return
                 self._report(err)
+                if isinstance(err, VaulticError) and err.status == 401:
+                    force = True
                 if isinstance(err, VaulticError) and err.status in (403, 404):
                     return
             attempt += 1

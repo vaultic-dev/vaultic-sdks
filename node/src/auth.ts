@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { AuthenticationError, VaulticError, errorFromResponse } from "./errors.js";
+import { AuthenticationError, NetworkError, VaulticError, errorFromResponse } from "./errors.js";
 
 /** Supplies a bearer token. `force` means the server rejected the last one — mint a new one. */
 export interface AuthProvider {
@@ -102,14 +102,25 @@ export function workloadIdentity(opts: WorkloadIdentityOptions): AuthProvider {
       oidc = await source.fetchToken(audience, ctx.fetch);
     }
     const issuedAt = Date.now();
-    const res = await ctx.fetch(`${ctx.serverUrl}/auth/workload`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-vaultic-source": "sdk-node" },
-      body: JSON.stringify({ workspace: ctx.workspace, provider: opts.provider, token: oidc }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    const text = await res.text();
-    const data = text ? JSON.parse(text) : {};
+    let res: Response;
+    try {
+      res = await ctx.fetch(`${ctx.serverUrl}/auth/workload`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-vaultic-source": "sdk-node" },
+        body: JSON.stringify({ workspace: ctx.workspace, provider: opts.provider, token: oidc }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (err) {
+      throw new NetworkError(`Could not reach the Vaultic server at ${ctx.serverUrl}: ${(err as Error).message}`);
+    }
+    // A proxy may answer with HTML; a body that isn't JSON must not escape as a SyntaxError.
+    let data: { token?: unknown; expiresAt?: unknown } | undefined;
+    try {
+      const text = await res.text();
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = undefined;
+    }
     if (!res.ok) {
       const err = errorFromResponse(res.status, data);
       // A failed exchange is an authentication problem whatever the status the server chose.
@@ -117,8 +128,9 @@ export function workloadIdentity(opts: WorkloadIdentityOptions): AuthProvider {
         ? new AuthenticationError(err.message, res.status, err.details)
         : err;
     }
-    if (typeof data.token !== "string") throw new AuthenticationError("Workload exchange returned no token");
-    const expiresAt = new Date(data.expiresAt).getTime();
+    if (typeof data?.token !== "string") throw new AuthenticationError("Workload exchange returned no token");
+    const expiresAt = new Date(String(data.expiresAt)).getTime();
+    if (!Number.isFinite(expiresAt)) throw new AuthenticationError("Workload exchange returned no usable expiry");
     cached = { token: data.token, refreshAt: refreshAtMs(issuedAt, expiresAt) };
     return data.token;
   }

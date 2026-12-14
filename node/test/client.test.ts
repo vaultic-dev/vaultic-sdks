@@ -8,6 +8,7 @@ import {
   NotFoundError,
   GoneError,
   ForbiddenError,
+  AuthenticationError,
 } from "../src/index.js";
 
 const BASE = "/workspaces/acme/projects/api/environments/prod";
@@ -25,6 +26,8 @@ interface Mock {
     tokens: string[];
     exchanges: number;
     leaseCalls: string[];
+    renewFailures: number; // answer the next N renewals with 503
+    exchangeHtml: boolean; // answer /auth/workload with an HTML 502 (a proxy page)
     sse: Array<import("node:http").ServerResponse>;
   };
 }
@@ -40,6 +43,8 @@ async function startMock(): Promise<Mock> {
     tokens: [],
     exchanges: 0,
     leaseCalls: [],
+    renewFailures: 0,
+    exchangeHtml: false,
     sse: [],
   };
   const etag = () => `"v${state.version}"`;
@@ -54,6 +59,10 @@ async function startMock(): Promise<Mock> {
       const auth = req.headers.authorization ?? "";
       if (req.url === "/auth/workload") {
         state.exchanges++;
+        if (state.exchangeHtml) {
+          res.writeHead(502, { "content-type": "text/html" });
+          return res.end("<html>Bad gateway</html>");
+        }
         return json(200, {
           token: `wl-${state.exchanges}`,
           expiresAt: new Date(Date.now() + 900_000).toISOString(),
@@ -95,6 +104,10 @@ async function startMock(): Promise<Mock> {
       }
       if (req.method === "POST" && req.url === `${BASE}/leases/L1/renew`) {
         state.leaseCalls.push("renew");
+        if (state.renewFailures > 0) {
+          state.renewFailures--;
+          return json(503, { error: "try later" });
+        }
         return json(200, { expiresAt: new Date(Date.now() + 3000).toISOString() });
       }
       if (req.method === "DELETE" && req.url === `${BASE}/leases/L1`) {
@@ -190,13 +203,24 @@ describe("@vaultic-dev/sdk", () => {
     });
     await client.get("A");
     mock.state.failExport = true;
-    // Within refresh + stale allowance (1s): refresh failure is swallowed, stale value served.
-    await client.refresh();
-    expect(errors).toHaveLength(1);
+    // An explicit refresh() reports the failure, but the cached value is still served.
+    await expect(client.refresh()).rejects.toThrow();
     expect(await client.get("A")).toBe("1");
     // Past the allowance: the failure surfaces.
     await new Promise((r) => setTimeout(r, 1100));
     await expect(client.get("A")).rejects.toThrow();
+  });
+
+  it("a failed background refresh is reported and the cached value is still served", async () => {
+    const errors: Error[] = [];
+    const { mock, client } = await setup({
+      cache: { refreshIntervalSeconds: 1, staleIfErrorSeconds: 60 },
+      onError: (e) => errors.push(e),
+    });
+    await client.get("A");
+    mock.state.failExport = true;
+    await vi.waitFor(() => expect(errors.length).toBeGreaterThanOrEqual(1), { timeout: 3000 });
+    expect(await client.get("A")).toBe("1");
   });
 
   it("reports checkpoints with secretIds and versions", async () => {
@@ -255,6 +279,53 @@ describe("@vaultic-dev/sdk", () => {
     await vi.waitFor(() => expect(mock.state.leaseCalls).toContain("renew"), { timeout: 4000 });
     await client.close();
     expect(mock.state.leaseCalls).toContain("revoke");
+  });
+
+  it("keeps renewing a lease after a transient 503", async () => {
+    const { mock, client } = await setup();
+    mock.state.renewFailures = 1;
+    const lease = await client.lease("DB");
+    const first = lease.expiresAt.getTime();
+    await vi.waitFor(() => expect(mock.state.leaseCalls.filter((c) => c === "renew").length).toBeGreaterThanOrEqual(2), {
+      timeout: 6000,
+    });
+    // expiresAt only ever holds a server-confirmed value: it moves forward after the successful renewal
+    await vi.waitFor(() => expect(lease.expiresAt.getTime()).toBeGreaterThan(first), { timeout: 2000 });
+  });
+
+  it("does not fire onChange for the first snapshot", async () => {
+    const { client } = await setup();
+    const seen: string[] = [];
+    client.onChange((n, _p, key) => void seen.push(key));
+    await client.get("A");
+    await new Promise((r) => setTimeout(r, 100));
+    expect(seen).toEqual([]);
+  });
+
+  it("refresh() as the first call still starts the background refresh", async () => {
+    const { mock, client } = await setup({ cache: { refreshIntervalSeconds: 1 } });
+    await client.refresh();
+    const calls = mock.state.exportCalls;
+    await vi.waitFor(() => expect(mock.state.exportCalls).toBeGreaterThan(calls), { timeout: 3000 });
+  });
+
+  it("refresh() rejects when the server is down, while get() keeps serving the cache", async () => {
+    const { mock, client } = await setup();
+    await client.get("A");
+    mock.state.failExport = true;
+    await expect(client.refresh()).rejects.toThrow();
+    expect(await client.get("A")).toBe("1");
+  });
+
+  it("maps a non-JSON exchange response to an AuthenticationError", async () => {
+    const { mock } = await setup();
+    mock.state.exchangeHtml = true;
+    const client = new Vaultic({
+      serverUrl: mock.url, workspace: "acme", project: "api", environment: "prod",
+      auth: workloadIdentity({ provider: "p", oidcToken: async () => "oidc" }),
+    });
+    open.push(client);
+    await expect(client.get("A")).rejects.toBeInstanceOf(AuthenticationError);
   });
 
   it("requires workspace/project/environment and auth", () => {

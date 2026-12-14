@@ -100,7 +100,7 @@
         },
         {
           "op": "refresh",
-          "expect": false
+          "error": "Any"
         },
         {
           "op": "get",

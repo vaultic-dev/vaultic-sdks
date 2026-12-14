@@ -33,7 +33,7 @@ type Options struct {
 	ServerURL, Workspace, Project, Environment string
 	Auth                                       AuthProvider
 	RefreshInterval                            time.Duration // default 60s
-	StaleIfError                               time.Duration // default 1h
+	StaleIfError                               time.Duration // default 1h (0 = default); negative = no stale window beyond RefreshInterval
 	Push                                       bool          // subscribe to the SSE change stream
 	Consumer                                   *Consumer
 	HTTPClient                                 *http.Client // TLS verification stays on unless you change it
@@ -182,7 +182,7 @@ func (c *Client) Refresh(ctx context.Context) (bool, error) {
 		before = c.snap.etag
 	}
 	c.mu.Unlock()
-	if err := c.refreshOnce(ctx); err != nil {
+	if err := c.refreshOnce(ctx, true); err != nil { // an explicit refresh reports failure instead of serving stale
 		return false, err
 	}
 	c.mu.Lock()
@@ -373,7 +373,7 @@ func (c *Client) ensure(ctx context.Context) (*snapshot, error) {
 	if s != nil && c.withinAllowance(s) {
 		return s, nil
 	}
-	if err := c.refreshOnce(ctx); err != nil {
+	if err := c.refreshOnce(ctx, false); err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
@@ -384,7 +384,9 @@ func (c *Client) ensure(ctx context.Context) (*snapshot, error) {
 	return c.snap, nil
 }
 
-func (c *Client) refreshOnce(ctx context.Context) error {
+// refreshOnce performs one serialised network refresh. strict: a failure is returned even when
+// stale values could still be served (used by the public Refresh).
+func (c *Client) refreshOnce(ctx context.Context, strict bool) error {
 	c.fetchMu.Lock()
 	defer c.fetchMu.Unlock()
 
@@ -400,7 +402,7 @@ func (c *Client) refreshOnce(ctx context.Context) error {
 	if err != nil {
 		c.mu.Lock()
 		c.failures++
-		serveStale := prev != nil && c.withinAllowance(prev)
+		serveStale := !strict && prev != nil && c.withinAllowance(prev)
 		c.mu.Unlock()
 		if serveStale {
 			c.report(err)
@@ -429,7 +431,9 @@ func (c *Client) refreshOnce(ctx context.Context) error {
 	}
 	c.mu.Unlock()
 
-	notify(prev, next, ls)
+	if prev != nil { // the first snapshot is not a change: listeners hear about later differences only
+		notify(prev, next, ls)
+	}
 	c.checkpoint(next)
 	if first {
 		go c.pollLoop()
@@ -441,10 +445,7 @@ func (c *Client) refreshOnce(ctx context.Context) error {
 }
 
 func notify(prev, next *snapshot, ls []listener) {
-	before := map[string]string{}
-	if prev != nil {
-		before = prev.values
-	}
+	before := prev.values
 	keySet := map[string]bool{}
 	for k := range before {
 		keySet[k] = true
@@ -523,7 +524,7 @@ func (c *Client) pollLoop() {
 			return
 		case <-time.After(time.Duration(float64(c.refresh) * backoff * jitter)):
 		}
-		if err := c.refreshOnce(c.bg); err != nil {
+		if err := c.refreshOnce(c.bg, false); err != nil {
 			c.report(err)
 		}
 	}

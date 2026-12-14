@@ -74,16 +74,23 @@ impl LeaseShared {
     async fn renew_loop(self: Arc<Self>) {
         let mut stop = self.stop.subscribe();
         let mut shutdown = self.client.shutdown.subscribe();
+        // Set after a transient failure: try again soon without touching the recorded expiry.
+        let mut retry: Option<Duration> = None;
         loop {
             if *stop.borrow() || *shutdown.borrow() {
                 return;
             }
             let exp = *self.expires.lock().unwrap();
-            if exp >= self.max_expires {
-                return; // at max lifetime; cannot extend
-            }
-            let remaining = (exp - Utc::now()).to_std().unwrap_or_default();
-            let wait = (remaining * 2 / 3).max(Duration::from_secs(1));
+            let wait = match retry.take() {
+                Some(w) => w,
+                None => {
+                    if exp >= self.max_expires {
+                        return; // at max lifetime; cannot extend
+                    }
+                    let remaining = (exp - Utc::now()).to_std().unwrap_or_default();
+                    (remaining * 2 / 3).max(Duration::from_secs(1))
+                }
+            };
             tokio::select! {
                 _ = stop.changed() => return,
                 _ = shutdown.changed() => return,
@@ -95,24 +102,54 @@ impl LeaseShared {
                 .await;
             match res {
                 Ok(r) => {
-                    if let Ok(v) = r.json::<serde_json::Value>().await {
-                        if let Some(t) = v
+                    let parsed = match r.json::<serde_json::Value>().await {
+                        Ok(v) => v
                             .get("expiresAt")
                             .and_then(|s| s.as_str())
-                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                        {
-                            *self.expires.lock().unwrap() = t.with_timezone(&Utc);
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok()),
+                        Err(_) => None,
+                    };
+                    match parsed {
+                        Some(t) => *self.expires.lock().unwrap() = t.with_timezone(&Utc),
+                        None => {
+                            // A renewal we cannot read is not a renewal: retry rather than spin on the old expiry.
+                            self.client.report(&Error::new(
+                                ErrorKind::Other,
+                                "lease renewal response had no usable expiresAt",
+                            ));
+                            if Utc::now() >= exp {
+                                return; // the lease has expired: nothing left to renew
+                            }
+                            retry = Some(retry_delay(exp));
                         }
                     }
                 }
                 Err(e) => {
                     self.client.report(&e);
-                    if e.status.is_some() {
-                        return; // server refused (revoked/expired): stop renewing
+                    if !is_transient(&e) {
+                        return; // server refused (revoked/expired/forbidden): stop renewing
                     }
+                    if Utc::now() >= exp {
+                        return; // the lease has expired: nothing left to renew
+                    }
+                    retry = Some(retry_delay(exp));
                 }
             }
         }
+    }
+}
+
+/// How soon to retry a failed renewal: 5 s, sooner as the expiry gets close.
+fn retry_delay(exp: DateTime<Utc>) -> Duration {
+    let remaining = (exp - Utc::now()).to_std().unwrap_or_default();
+    (remaining / 3).clamp(Duration::from_secs(1), Duration::from_secs(5))
+}
+
+/// Worth retrying: no HTTP status (network), request timeout, rate limit, or a server error.
+fn is_transient(e: &Error) -> bool {
+    match e.status {
+        None => true,
+        Some(s) => s == 408 || s == 429 || s >= 500,
     }
 }
 

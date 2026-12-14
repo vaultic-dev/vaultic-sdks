@@ -152,7 +152,8 @@ async fn conformance() {
                     other => panic!("unknown op {other}"),
                 };
                 match (step.get("error"), got) {
-                    (Some(want), Err(e)) if e.kind == kind_of(want.as_str().unwrap()) => {}
+                    (Some(want), Err(_)) if want.as_str() == Some("Any") => {}
+                    (Some(want), Err(e)) if want.as_str() != Some("Any") && e.kind == kind_of(want.as_str().unwrap()) => {}
                     (Some(want), other) => {
                         problem = Some(format!("want {want} error, got {other:?}"));
                         break 'steps;

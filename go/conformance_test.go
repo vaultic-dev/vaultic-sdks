@@ -229,6 +229,12 @@ func TestConformance(t *testing.T) {
 						t.Fatalf("unknown op %v", step["op"])
 					}
 					if want, ok := step["error"].(string); ok {
+						if want == "Any" {
+							if callErr == nil {
+								t.Fatalf("op %v: want an error, got none", step["op"])
+							}
+							continue
+						}
 						if !errors.Is(callErr, sentinels[want]) {
 							t.Fatalf("op %v: want %s error, got %v", step["op"], want, callErr)
 						}

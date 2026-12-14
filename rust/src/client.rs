@@ -217,7 +217,8 @@ impl Vaultic {
     /// Re-check the server now. `Ok(true)` if the values changed.
     pub async fn refresh(&self) -> Result<bool> {
         let before = self.inner.read(|s| Some(s.etag.clone()));
-        if self.inner.refresh_once().await? {
+        // An explicit refresh reports failure instead of serving stale.
+        if self.inner.refresh_once(true).await? {
             self.inner.start_background();
         }
         let after = self.inner.read(|s| Some(s.etag.clone()));
@@ -404,7 +405,7 @@ impl Inner {
         if fresh {
             return Ok(());
         }
-        if self.refresh_once().await? {
+        if self.refresh_once(false).await? {
             self.start_background();
         }
         if self.state.lock().unwrap().snap.is_none() {
@@ -425,8 +426,9 @@ impl Inner {
         }
     }
 
-    /// Returns `true` when this call installed the very first snapshot.
-    pub(crate) async fn refresh_once(self: &Arc<Self>) -> Result<bool> {
+    /// Returns `true` when this call installed the very first snapshot. `strict`: a failure is
+    /// returned even when stale values could still be served (used by the public `refresh`).
+    pub(crate) async fn refresh_once(self: &Arc<Self>, strict: bool) -> Result<bool> {
         let _serial = self.fetch_lock.lock().await;
         if self.is_closed() {
             return Err(Error::new(ErrorKind::Closed, "client closed"));
@@ -437,7 +439,7 @@ impl Inner {
                 let serve_stale = {
                     let mut st = self.state.lock().unwrap();
                     st.failures += 1;
-                    st.snap.as_ref().map(|s| self.within_allowance(s)).unwrap_or(false)
+                    !strict && st.snap.as_ref().map(|s| self.within_allowance(s)).unwrap_or(false)
                 };
                 if serve_stale {
                     self.report(&e);
@@ -458,7 +460,11 @@ impl Inner {
                 return Ok(false);
             };
             let before = st.snap.as_ref().map(|s| &s.values);
-            let mut keys: Vec<&String> = before.into_iter().flat_map(|m| m.keys()).chain(next.values.keys()).collect();
+            // The first snapshot is not a change: listeners hear about later differences only.
+            let mut keys: Vec<&String> = match before {
+                Some(m) => m.keys().chain(next.values.keys()).collect(),
+                None => Vec::new(),
+            };
             keys.sort();
             keys.dedup();
             let changes: Vec<(String, Option<String>, Option<String>)> = keys
@@ -523,7 +529,7 @@ impl Inner {
                 _ = stop.changed() => return,
                 _ = tokio::time::sleep(delay) => {}
             }
-            if let Err(e) = self.refresh_once().await {
+            if let Err(e) = self.refresh_once(false).await {
                 if e.kind == ErrorKind::Closed {
                     return;
                 }
@@ -536,13 +542,15 @@ impl Inner {
         use futures_util::StreamExt;
         let mut stop = self.shutdown.subscribe();
         let mut attempt: u32 = 0;
+        let mut force = false; // the stream was rejected with 401: mint a fresh token for the next attempt
         loop {
             if *stop.borrow() {
                 return;
             }
+            let force_now = std::mem::take(&mut force);
             let outcome: Result<()> = async {
                 let ctx = AuthContext { server_url: &self.server_url, workspace: &self.workspace, http: &self.http };
-                let token = self.auth.token(&ctx, false).await?;
+                let token = self.auth.token(&ctx, force_now).await?;
                 let res = self
                     .http
                     .get(format!("{}{}", self.server_url, self.env_path("/events")))
@@ -570,7 +578,7 @@ impl Inner {
                             while let Some(idx) = buf.find("\n\n") {
                                 let frame: String = buf.drain(..idx + 2).collect();
                                 if frame.lines().any(|l| l.trim() == "event: change") {
-                                    if let Err(e) = self.refresh_once().await {
+                                    if let Err(e) = self.refresh_once(false).await {
                                         self.report(&e);
                                     }
                                 }
@@ -585,6 +593,9 @@ impl Inner {
             }
             if let Err(e) = outcome {
                 self.report(&e);
+                if e.status == Some(401) {
+                    force = true;
+                }
                 if matches!(e.status, Some(403) | Some(404)) {
                     return; // the server doesn't offer the stream; polling covers it
                 }

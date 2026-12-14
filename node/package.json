@@ -1,6 +1,6 @@
 {
   "name": "@vaultic-dev/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Official Vaultic runtime SDK for Node.js: fetch secrets by name, cache in memory, refresh live, authenticate keylessly via workload identity.",
   "license": "Apache-2.0",
   "type": "module",

@@ -85,7 +85,7 @@ def test_sync(base, sc):
                     if op == "getPrevious": return client.get_previous(step["key"])
                     if op == "lease": return client.lease(step["key"]).value
                 if "error" in step:
-                    with pytest.raises(ERRORS[step["error"]]):
+                    with pytest.raises(Exception if step["error"] == "Any" else ERRORS[step["error"]]):
                         call()
                 else:
                     assert call() == step["expect"]
@@ -140,7 +140,7 @@ async def test_async(base, sc):
                         if op == "getPrevious": return await client.get_previous(step["key"])
                         if op == "lease": return (await client.lease(step["key"])).value
                     if "error" in step:
-                        with pytest.raises(ERRORS[step["error"]]):
+                        with pytest.raises(Exception if step["error"] == "Any" else ERRORS[step["error"]]):
                             await call()
                     else:
                         assert await call() == step["expect"]

@@ -9,7 +9,7 @@ from typing import Callable, Optional
 
 import httpx
 
-from .errors import AuthenticationError, VaulticError, error_from_response
+from .errors import AuthenticationError, NetworkError, VaulticError, error_from_response
 
 K8S_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 DEFAULT_AUDIENCE = "vaultic"
@@ -142,7 +142,13 @@ class WorkloadIdentity(AuthProvider):
         return {"workspace": ctx.workspace, "provider": self.provider, "token": oidc}
 
     def _store(self, res: httpx.Response, issued: float) -> str:
-        data = res.json() if res.content else {}
+        # A proxy may answer with HTML; a body that isn't JSON must not escape as a ValueError.
+        try:
+            data = res.json() if res.content else {}
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            data = {} if res.status_code < 400 else None
         if res.status_code >= 400:
             err = error_from_response(res.status_code, data)
             if res.status_code != 401 and isinstance(err, VaulticError):
@@ -151,7 +157,10 @@ class WorkloadIdentity(AuthProvider):
         token = data.get("token")
         if not isinstance(token, str):
             raise AuthenticationError("Workload exchange returned no token")
-        expires = datetime.fromisoformat(data["expiresAt"].replace("Z", "+00:00")).timestamp()
+        try:
+            expires = datetime.fromisoformat(str(data["expiresAt"]).replace("Z", "+00:00")).timestamp()
+        except (KeyError, ValueError):
+            raise AuthenticationError("Workload exchange returned no usable expiry") from None
         self._token, self._refresh_at = token, refresh_at(issued, expires)
         return token
 
@@ -181,12 +190,15 @@ class WorkloadIdentity(AuthProvider):
                         raise AuthenticationError(_NO_SOURCE)
                     oidc = src()
             issued = time.time()
-            res = ctx.http.post(
-                f"{ctx.server_url}/auth/workload",
-                json=self._body(ctx, oidc),
-                headers={"x-vaultic-source": "sdk-python"},
-                timeout=15,
-            )
+            try:
+                res = ctx.http.post(
+                    f"{ctx.server_url}/auth/workload",
+                    json=self._body(ctx, oidc),
+                    headers={"x-vaultic-source": "sdk-python"},
+                    timeout=15,
+                )
+            except httpx.HTTPError as err:
+                raise NetworkError(f"Could not reach the Vaultic server at {ctx.server_url}: {err}") from None
             return self._store(res, issued)
 
     async def aget_token(self, ctx, force=False):
@@ -214,12 +226,15 @@ class WorkloadIdentity(AuthProvider):
                     raise AuthenticationError(_NO_SOURCE)
                 oidc = src()
         issued = time.time()
-        res = await ctx.http.post(
-            f"{ctx.server_url}/auth/workload",
-            json=self._body(ctx, oidc),
-            headers={"x-vaultic-source": "sdk-python"},
-            timeout=15,
-        )
+        try:
+            res = await ctx.http.post(
+                f"{ctx.server_url}/auth/workload",
+                json=self._body(ctx, oidc),
+                headers={"x-vaultic-source": "sdk-python"},
+                timeout=15,
+            )
+        except httpx.HTTPError as err:
+            raise NetworkError(f"Could not reach the Vaultic server at {ctx.server_url}: {err}") from None
         return self._store(res, issued)
 
     def __repr__(self) -> str:

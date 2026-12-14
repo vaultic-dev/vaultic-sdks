@@ -41,11 +41,14 @@ class Lease:
         self._client._leases.discard(self)
         self._client._request("DELETE", f"/leases/{quote(self.lease_id, safe='')}")
 
-    def _schedule(self) -> None:
-        if self._done or self._client._closed or self.expires_at >= self.max_expires_at:
+    def _schedule(self, retry_in: Optional[float] = None) -> None:
+        if self._done or self._client._closed:
             return
+        if retry_in is None and self.expires_at >= self.max_expires_at:
+            return  # at max lifetime; cannot extend
         remaining = (self.expires_at - datetime.now(self.expires_at.tzinfo)).total_seconds()
-        self._timer = threading.Timer(max(1.0, remaining * 2 / 3), self._renew)
+        delay = retry_in if retry_in is not None else max(1.0, remaining * 2 / 3)
+        self._timer = threading.Timer(delay, self._renew)
         self._timer.daemon = True
         self._timer.start()
 
@@ -55,12 +58,16 @@ class Lease:
         try:
             body = self._client._request("POST", f"/leases/{quote(self.lease_id, safe='')}/renew", json={}).json()
             self.expires_at = _parse_ts(body["expiresAt"])
-        except VaulticError as err:
+        except Exception as err:
             self._client._report(err)
-            if err.status is not None:
-                return  # server refused: stop renewing
-        except Exception as err:  # transient
-            self._client._report(err)
+            # A definitive refusal (revoked, expired, forbidden) ends renewal; a network error, 408,
+            # 429 or 5xx is transient, so keep trying while the lease may still be alive.
+            if not _core.is_transient(err):
+                return
+            if datetime.now(self.expires_at.tzinfo) >= self.expires_at:
+                return  # the lease has expired: nothing left to renew
+            self._schedule(retry_in=_core.retry_delay((self.expires_at - datetime.now(self.expires_at.tzinfo)).total_seconds()))
+            return
         self._schedule()
 
 
@@ -99,12 +106,13 @@ class Vaultic:
         self._own_http = http_client is None
         self._on_error = on_error
         self._snap: Optional[Snapshot] = None
-        self._lock = threading.RLock()
+        self._fetch_lock = threading.Lock()  # one network refresh at a time; reads never take it
         self._listeners: List[tuple] = []
         self._failures = 0
         self._closed = False
         self._stop = threading.Event()
         self._started = False
+        self._stream: Optional[httpx.Response] = None  # open SSE response, closed by close()
         self._leases: set = set()
 
     # ---- public API ----
@@ -123,7 +131,7 @@ class Vaultic:
 
     def refresh(self) -> bool:
         before = self._snap.etag if self._snap else None
-        self._refresh_once()
+        self._refresh_once(strict=True)  # an explicit refresh reports failure instead of serving stale
         return (self._snap.etag if self._snap else None) != before
 
     def on_change(self, keys: Union[Iterable[str], ChangeHandler, None], handler=None):
@@ -164,9 +172,14 @@ class Vaultic:
                 self._report(err)
         self._closed = True
         self._stop.set()
-        with self._lock:
-            self._snap = None
-            self._listeners = []
+        self._snap = None
+        self._listeners = []
+        stream = self._stream
+        if stream is not None:  # unblock the push thread even when the http client is the caller's
+            try:
+                stream.close()
+            except Exception:
+                pass
         if self._own_http:
             self._http.close()
 
@@ -222,22 +235,34 @@ class Vaultic:
     def _ensure(self) -> Snapshot:
         if self._closed:
             raise VaulticError("Vaultic client is closed")
-        with self._lock:
-            if self._snap is None:
-                self._snap = self._fetch()
-                self._after_apply(None, self._snap)
-                self._start_background()
-                return self._snap
-            if not _core.within_stale_allowance(self._cfg, self._snap):
-                self._refresh_once()
-            return self._snap
+        snap = self._snap
+        if snap is not None and _core.within_stale_allowance(self._cfg, snap):
+            return snap  # fast path: never waits for a refresh that is in flight
+        self._refresh_once(only_if_stale=True)
+        snap = self._snap
+        if snap is None:
+            raise VaulticError("Vaultic client is closed")
+        return snap
 
-    def _refresh_once(self) -> None:
+    def _refresh_once(self, strict: bool = False, only_if_stale: bool = False) -> None:
+        """One network refresh, serialised. ``strict``: a failure raises even when stale values
+        could still be served (used by the public ``refresh()``). ``only_if_stale``: skip the fetch
+        when another caller installed a usable snapshot while this one waited for the lock."""
         if self._closed:
+            if strict:
+                raise VaulticError("Vaultic client is closed")
             return
-        with self._lock:
+        with self._fetch_lock:
+            if self._closed:
+                if strict:
+                    raise VaulticError("Vaultic client is closed")
+                return
+            if only_if_stale and self._snap is not None and _core.within_stale_allowance(self._cfg, self._snap):
+                return
             try:
                 nxt = self._fetch()
+                if self._closed:
+                    return  # closed while fetching: don't put secrets back on a closed client
                 self._failures = 0
                 if nxt is None:
                     if self._snap:
@@ -246,20 +271,23 @@ class Vaultic:
                 prev, self._snap = self._snap, nxt
             except Exception as err:
                 self._failures += 1
-                if self._snap and _core.within_stale_allowance(self._cfg, self._snap):
+                if not strict and self._snap and _core.within_stale_allowance(self._cfg, self._snap):
                     self._report(err)  # serve stale
                     return
                 raise
-        self._after_apply(prev, nxt)
+            self._start_background()
+        self._after_apply(prev, nxt)  # outside the lock: handlers may call back into the client
 
     def _after_apply(self, prev: Optional[Snapshot], nxt: Snapshot) -> None:
-        for key, new, old in _core.diff(prev, nxt):
-            for keys, handler in list(self._listeners):
-                if keys is None or key in keys:
-                    try:
-                        handler(new, old, key)
-                    except Exception as err:
-                        self._report(err)
+        # The first snapshot is not a change: listeners hear about later differences only.
+        if prev is not None:
+            for key, new, old in _core.diff(prev, nxt):
+                for keys, handler in list(self._listeners):
+                    if keys is None or key in keys:
+                        try:
+                            handler(new, old, key)
+                        except Exception as err:
+                            self._report(err)
         self._checkpoint(nxt)
 
     def _checkpoint(self, snap: Snapshot) -> None:
@@ -290,10 +318,12 @@ class Vaultic:
 
     def _push_loop(self) -> None:
         attempt = 0
+        force = False  # the stream was rejected with 401: mint a fresh token for the next attempt
         while not self._closed:
             try:
                 ctx = AuthContext(self._cfg.server_url, self._cfg.workspace, self._http)
-                token = self._auth.get_token(ctx)
+                token = self._auth.get_token(ctx, force=force)
+                force = False
                 with self._http.stream(
                     "GET",
                     self._cfg.server_url + self._cfg.env_path("/events"),
@@ -301,11 +331,16 @@ class Vaultic:
                              "x-vaultic-source": "sdk-python"},
                     timeout=httpx.Timeout(15, read=None),
                 ) as res:
+                    self._stream = res
+                    if self._closed:
+                        return  # close() ran before the stream was recorded
                     if res.status_code >= 400:
                         raise error_from_response(res.status_code, None)
                     attempt = 0
                     buf = ""
                     for chunk in res.iter_text():
+                        if self._closed:
+                            return
                         buf += chunk
                         frames, buf = _core.sse_frames(buf)
                         for frame in frames:
@@ -318,8 +353,12 @@ class Vaultic:
                 if self._closed:
                     return
                 self._report(err)
+                if isinstance(err, VaulticError) and err.status == 401:
+                    force = True
                 if isinstance(err, VaulticError) and err.status in (403, 404):
                     return  # polling covers it
+            finally:
+                self._stream = None
             attempt += 1
             if self._stop.wait(min(2 ** attempt, 30)):
                 return

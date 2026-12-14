@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vaultic-sdk"
-version = "0.1.0"
+version = "0.2.0"
 description = "Official Vaultic runtime SDK for Python: fetch secrets by name, cache in memory, refresh live, authenticate keylessly via workload identity."
 readme = "README.md"
 license = { text = "Apache-2.0" }

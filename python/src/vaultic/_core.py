@@ -102,6 +102,19 @@ def within_stale_allowance(cfg: Config, snap: Snapshot) -> bool:
     return time.monotonic() - snap.fetched_at <= cfg.refresh_s + cfg.stale_s
 
 
+def is_transient(err: BaseException) -> bool:
+    """Worth retrying: no HTTP status (network), request timeout, rate limit, or a server error."""
+    status = getattr(err, "status", None)
+    if not isinstance(err, VaulticError) or status is None:
+        return True
+    return status in (408, 429) or status >= 500
+
+
+def retry_delay(remaining: float) -> float:
+    """How soon to retry a failed lease renewal: 5 s, sooner as the expiry gets close."""
+    return min(5.0, max(1.0, remaining / 3))
+
+
 def sse_frames(buf: str):
     """Split an SSE buffer into (complete frames, remainder)."""
     parts = buf.split("\n\n")

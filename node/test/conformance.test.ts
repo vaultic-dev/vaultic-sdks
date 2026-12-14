@@ -69,7 +69,8 @@ describe("conformance", () => {
               case "lease": return (await client.lease(step.key)).value;
             }
           };
-          if (step.error) await expect(call()).rejects.toBeInstanceOf(ERRORS[step.error]);
+          if (step.error === "Any") await expect(call()).rejects.toThrow();
+          else if (step.error) await expect(call()).rejects.toBeInstanceOf(ERRORS[step.error]);
           else expect(await call()).toEqual(step.expect);
         }
       } finally {
