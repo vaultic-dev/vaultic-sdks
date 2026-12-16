@@ -329,6 +329,12 @@ describe("@vaultic-dev/sdk", () => {
   });
 
   it("requires workspace/project/environment and auth", () => {
-    expect(() => new Vaultic({ auth: serviceToken("x"), serverUrl: "http://x" })).toThrow(/required/);
+    // The constructor falls back to $VAULTIC_*; clear them so a job that sets them can't mask this.
+    for (const name of ["VAULTIC_WORKSPACE", "VAULTIC_PROJECT", "VAULTIC_ENVIRONMENT"]) vi.stubEnv(name, "");
+    try {
+      expect(() => new Vaultic({ auth: serviceToken("x"), serverUrl: "http://x" })).toThrow(/required/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
