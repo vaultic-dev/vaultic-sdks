@@ -8,9 +8,9 @@ name: Release
 #   rust/Cargo.toml       -> crates vaultic-sdk         (tag rust-vX.Y.Z)
 #   go/VERSION            -> Go proxy, tag only         (tag go/vX.Y.Z)
 #
-# The registry tokens are not stored in GitHub. They live in Vaultic (project vaultic, env
-# pipeline) and the job reads them with its GitHub OIDC token (workload identity); the trust rule
-# `sdks-release` allows this repo on refs/heads/main only. Repo Actions variables:
+# The registry tokens are not stored in GitHub. They live in Vaultic (project vaultic-pipeline, env
+# main) and the job reads them with its GitHub OIDC token (workload identity); the trust rule
+# `sdks-release-main` allows this repo on refs/heads/main only. Repo Actions variables:
 # VAULTIC_WORKLOAD_PROVIDER, VAULTIC_WORKSPACE, VAULTIC_PROJECT (optional: VAULTIC_ENVIRONMENT).
 on:
   push:
@@ -29,7 +29,7 @@ env:
   VAULTIC_WORKLOAD_PROVIDER: ${{ vars.VAULTIC_WORKLOAD_PROVIDER }}
   VAULTIC_WORKSPACE: ${{ vars.VAULTIC_WORKSPACE }}
   VAULTIC_PROJECT: ${{ vars.VAULTIC_PROJECT }}
-  VAULTIC_ENVIRONMENT: ${{ vars.VAULTIC_ENVIRONMENT || 'pipeline' }}
+  VAULTIC_ENVIRONMENT: ${{ vars.VAULTIC_ENVIRONMENT || 'main' }}
 
 jobs:
   node:
