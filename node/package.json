@@ -3,6 +3,7 @@
   "version": "0.2.0",
   "description": "Official Vaultic runtime SDK for Node.js: fetch secrets by name, cache in memory, refresh live, authenticate keylessly via workload identity.",
   "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/vaultic-dev/vaultic-sdks.git", "directory": "node" },
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
